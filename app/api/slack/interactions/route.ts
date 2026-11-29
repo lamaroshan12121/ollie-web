@@ -1,0 +1,105 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { wait } from "@trigger.dev/sdk";
+
+export const runtime = "nodejs";
+
+// Proves the request really came from Slack (and isn't a replay).
+function verifySlackSignature(
+  rawBody: string,
+  timestamp: string | null,
+  signature: string | null
+): boolean {
+  const secret = process.env.SLACK_SIGNING_SECRET;
+  if (!secret || !timestamp || !signature) return false;
+
+  const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
+  if (!Number.isFinite(ageSeconds) || ageSeconds > 300) return false;
+
+  const expected =
+    "v0=" + createHmac("sha256", secret).update(`v0:${timestamp}:${rawBody}`).digest("hex");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(signature);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+type SlackAction = { action_id: string; value?: string };
+type SlackPayload = {
+  type: string;
+  user?: { id: string };
+  actions?: SlackAction[];
+  response_url?: string;
+};
+
+// Posts a follow-up message in the channel (keeps the original diagnosis visible).
+async function reply(responseUrl: string | undefined, text: string) {
+  if (!responseUrl) return;
+  await fetch(responseUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ response_type: "in_channel", replace_original: false, text }),
+  }).catch(() => {});
+}
+
+export async function POST(request: Request) {
+  const rawBody = await request.text();
+
+  if (
+    !verifySlackSignature(
+      rawBody,
+      request.headers.get("x-slack-request-timestamp"),
+      request.headers.get("x-slack-signature")
+    )
+  ) {
+    return new Response("Invalid signature", { status: 401 });
+  }
+
+  const payloadText = new URLSearchParams(rawBody).get("payload");
+  if (!payloadText) return new Response("Missing payload", { status: 400 });
+
+  let payload: SlackPayload;
+  try {
+    payload = JSON.parse(payloadText) as SlackPayload;
+  } catch {
+    return new Response("Bad payload", { status: 400 });
+  }
+
+  if (payload.type !== "block_actions") return new Response("Ignored", { status: 200 });
+
+  const action = payload.actions?.[0];
+  const userId = payload.user?.id;
+  if (!action || !userId) return new Response("Bad payload", { status: 400 });
+
+  // Only the configured approver may act.
+  const approver = process.env.SLACK_APPROVER_USER_ID;
+  if (!approver || userId !== approver) {
+    await reply(payload.response_url, `<@${userId}> is not allowed to approve actions for Ollie.`);
+    return new Response("", { status: 200 });
+  }
+
+  const tokenId = action.value ?? "";
+  if (!/^waitpoint_[A-Za-z0-9]+$/.test(tokenId)) {
+    return new Response("Bad token", { status: 400 });
+  }
+
+  const decision =
+    action.action_id === "ollie_approve"
+      ? "approve"
+      : action.action_id === "ollie_dismiss"
+        ? "dismiss"
+        : null;
+  if (!decision) return new Response("Unknown action", { status: 400 });
+
+  try {
+    await wait.completeToken(tokenId, { decision, userId });
+    await reply(
+      payload.response_url,
+      decision === "approve"
+        ? `Approved by <@${userId}>. Ollie is continuing.`
+        : `Dismissed by <@${userId}>.`
+    );
+  } catch {
+    await reply(payload.response_url, "That request already finished or expired.");
+  }
+
+  return new Response("", { status: 200 });
+}
