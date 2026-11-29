@@ -1,5 +1,4 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { wait } from "@trigger.dev/sdk";
 
 // Proves the request really came from Slack (and isn't a replay).
 function verifySlackSignature(
@@ -18,6 +17,23 @@ function verifySlackSignature(
   const a = Buffer.from(expected);
   const b = Buffer.from(signature);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Releases the waiting incident workflow. Plain HTTP call, no SDK.
+async function completeWaitpoint(tokenId: string, data: unknown): Promise<void> {
+  const key = process.env.TRIGGER_SECRET_KEY;
+  if (!key) throw new Error("TRIGGER_SECRET_KEY is not set");
+
+  const res = await fetch(
+    `https://api.trigger.dev/api/v1/waitpoints/tokens/${tokenId}/complete`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+      signal: AbortSignal.timeout(8000),
+    }
+  );
+  if (!res.ok) throw new Error(`Trigger.dev complete failed: HTTP ${res.status}`);
 }
 
 type SlackAction = { action_id: string; value?: string };
@@ -88,18 +104,17 @@ export async function POST(request: Request) {
   if (!decision) return new Response("Unknown action", { status: 400 });
 
   try {
-    await wait.completeToken(tokenId, { decision, userId });
+    await completeWaitpoint(tokenId, { decision, userId });
     await reply(
       payload.response_url,
       decision === "approve"
         ? `Approved by <@${userId}>. Ollie is continuing.`
         : `Dismissed by <@${userId}>.`
     );
-    
   } catch (err) {
     // Log the real reason in Vercel's function logs (never includes secrets).
     console.error(
-      "completeToken failed:",
+      "completeWaitpoint failed:",
       err instanceof Error ? `${err.name}: ${err.message}` : String(err)
     );
     await reply(payload.response_url, "Ollie could not release that request. Check the function logs.");
