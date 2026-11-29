@@ -36,21 +36,47 @@ async function completeWaitpoint(tokenId: string, data: unknown): Promise<void> 
   if (!res.ok) throw new Error(`Trigger.dev complete failed: HTTP ${res.status}`);
 }
 
+type SlackBlock = { type: string; [key: string]: unknown };
 type SlackAction = { action_id: string; value?: string };
 type SlackPayload = {
   type: string;
   user?: { id: string };
   actions?: SlackAction[];
   response_url?: string;
+  message?: { blocks?: SlackBlock[] };
 };
 
-// Posts a follow-up message in the channel (keeps the original diagnosis visible).
+// Posts a follow-up message in the channel (keeps the original visible).
 async function reply(responseUrl: string | undefined, text: string) {
   if (!responseUrl) return;
   await fetch(responseUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ response_type: "in_channel", replace_original: false, text }),
+  }).catch(() => {});
+}
+
+// Rewrites the original message: keeps the diagnosis, removes the buttons,
+// and adds a status line. This makes a second click impossible.
+async function markDecided(payload: SlackPayload, statusText: string) {
+  const responseUrl = payload.response_url;
+  if (!responseUrl) return;
+
+  const originalBlocks = payload.message?.blocks;
+  if (!originalBlocks || originalBlocks.length === 0) {
+    await reply(responseUrl, statusText);
+    return;
+  }
+
+  const blocks: SlackBlock[] = [
+    ...originalBlocks.filter((b) => b.type !== "actions"),
+    { type: "context", elements: [{ type: "mrkdwn", text: statusText }] },
+  ];
+
+  await fetch(responseUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ replace_original: true, text: "Incident update", blocks }),
   }).catch(() => {});
 }
 
@@ -105,8 +131,8 @@ export async function POST(request: Request) {
 
   try {
     await completeWaitpoint(tokenId, { decision, userId });
-    await reply(
-      payload.response_url,
+    await markDecided(
+      payload,
       decision === "approve"
         ? `Approved by <@${userId}>. Ollie is continuing.`
         : `Dismissed by <@${userId}>.`
