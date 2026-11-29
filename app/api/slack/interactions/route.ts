@@ -95,8 +95,14 @@ export async function POST(request: Request) {
         ? `Approved by <@${userId}>. Ollie is continuing.`
         : `Dismissed by <@${userId}>.`
     );
-  } catch {
-    await reply(payload.response_url, "That request already finished or expired.");
+    
+  } catch (err) {
+    // Log the real reason in Vercel's function logs (never includes secrets).
+    console.error(
+      "completeToken failed:",
+      err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+    );
+    await reply(payload.response_url, "Ollie could not release that request. Check the function logs.");
   }
 
   return new Response("", { status: 200 });
