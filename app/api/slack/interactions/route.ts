@@ -1,8 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { wait } from "@trigger.dev/sdk";
 
-export const runtime = "nodejs";
-
 // Proves the request really came from Slack (and isn't a replay).
 function verifySlackSignature(
   rawBody: string,
