@@ -19,7 +19,11 @@ function verifySlackSignature(
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+class TokenExpiredError extends Error {}
+
 // Releases the waiting incident workflow. Plain HTTP call, no SDK.
+// Throws TokenExpiredError if trigger.dev did not accept the completion
+// (for example the 3-minute approval window already closed).
 async function completeWaitpoint(tokenId: string, data: unknown): Promise<void> {
   const key = process.env.TRIGGER_SECRET_KEY;
   if (!key) throw new Error("TRIGGER_SECRET_KEY is not set");
@@ -34,6 +38,8 @@ async function completeWaitpoint(tokenId: string, data: unknown): Promise<void> 
     }
   );
   if (!res.ok) throw new Error(`Trigger.dev complete failed: HTTP ${res.status}`);
+  const body = (await res.json().catch(() => null)) as { success?: boolean } | null;
+  if (!body || body.success !== true) throw new TokenExpiredError("Token already completed or expired");
 }
 
 type SlackBlock = { type: string; [key: string]: unknown };
@@ -138,6 +144,13 @@ export async function POST(request: Request) {
         : `Dismissed by <@${userId}>.`
     );
   } catch (err) {
+    if (err instanceof TokenExpiredError) {
+      await markDecided(
+        payload,
+        `Too late: this request expired before <@${userId}> responded, so no action was taken. Ollie has already escalated.`
+      );
+      return new Response("", { status: 200 });
+    }
     // Log the real reason in Vercel's function logs (never includes secrets).
     console.error(
       "completeWaitpoint failed:",
