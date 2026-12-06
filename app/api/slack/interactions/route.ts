@@ -21,6 +21,11 @@ function verifySlackSignature(
 
 class TokenExpiredError extends Error {}
 
+// Must match ESCALATE_AFTER in the ollie repo (src/trigger/incident.ts).
+// trigger.dev may still answer "success" for a token that already timed out,
+// so we also judge expiry from the age of the Slack message.
+const APPROVAL_WINDOW_SECONDS = 180;
+
 // Releases the waiting incident workflow. Plain HTTP call, no SDK.
 // Throws TokenExpiredError if trigger.dev did not accept the completion
 // (for example the 3-minute approval window already closed).
@@ -49,7 +54,7 @@ type SlackPayload = {
   user?: { id: string };
   actions?: SlackAction[];
   response_url?: string;
-  message?: { blocks?: SlackBlock[] };
+  message?: { ts?: string; blocks?: SlackBlock[] };
 };
 
 // Posts a follow-up message in the channel (keeps the original visible).
@@ -136,6 +141,10 @@ export async function POST(request: Request) {
   if (!decision) return new Response("Unknown action", { status: 400 });
 
   try {
+    const postedAt = Number(payload.message?.ts);
+    if (Number.isFinite(postedAt) && Date.now() / 1000 - postedAt > APPROVAL_WINDOW_SECONDS) {
+      throw new TokenExpiredError("Approval window closed");
+    }
     await completeWaitpoint(tokenId, { decision, userId });
     await markDecided(
       payload,
